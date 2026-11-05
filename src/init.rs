@@ -1,0 +1,105 @@
+use std::collections::BTreeMap;
+
+use anyhow::{Result, bail};
+use semver::Version;
+
+use crate::{
+    marker::{self, Marker},
+    seal::{annotation, check_private, check_rewritable, check_tags, short, tag_name},
+    vcs::{Finish, Vcs},
+    workspace::{Edits, Package, Workspace},
+};
+
+#[derive(clap::Args)]
+#[command(group(clap::ArgGroup::new("mode").required(true)))]
+pub struct Opts {
+    #[arg(long, group = "mode")]
+    global: bool,
+    #[arg(long, group = "mode")]
+    local: bool,
+    #[arg(long, requires = "global")]
+    version: Option<Version>,
+}
+
+pub async fn run(vcs: &mut Vcs, opts: Opts) -> Result<()> {
+    vcs.snapshot().await?;
+    let target = vcs.target().await?;
+    if let Some(seal) = vcs.seals(&target.commit, true).await?.first() {
+        bail!(
+            "already initialized: {} is sealed ({})",
+            short(&seal.commit),
+            seal.marker
+        );
+    }
+    let ws = Workspace::discover(vcs.root())?;
+    let published: Vec<&Package> = ws.published().collect();
+    let Some(first) = published.first() else {
+        bail!("no publishable packages found in {}", vcs.root().display());
+    };
+
+    let mut edits = Edits::new(vcs.root());
+    let (marker, tags) = if opts.global {
+        let version = match opts.version {
+            Some(version) => {
+                let versions: BTreeMap<String, Version> = published
+                    .iter()
+                    .map(|p| (p.name.clone(), version.clone()))
+                    .collect();
+                ws.set_versions(&mut edits, &versions)?;
+                version
+            }
+            None => {
+                let mismatched: Vec<String> = published
+                    .iter()
+                    .filter(|p| p.version != first.version)
+                    .map(|p| format!("{} {}", p.name, p.version))
+                    .collect();
+                if !mismatched.is_empty() {
+                    bail!(
+                        "packages don't share one version ({} {} vs {}); pass --version",
+                        first.name,
+                        first.version,
+                        mismatched.join(", ")
+                    );
+                }
+                first.version.clone()
+            }
+        };
+        let tags = vec![format!("v{version}")];
+        (Marker::Global(version), tags)
+    } else {
+        let mut tags = vec![];
+        for p in &published {
+            let tag = tag_name(&p.name, &p.version);
+            match vcs.tag(&tag).await? {
+                None => tags.push(tag),
+                Some(tagged) if tagged.change_id() == target.commit.change_id() => tags.push(tag),
+                Some(tagged) => {
+                    tracing::warn!("tag {tag} already exists on {}, leaving it", short(&tagged));
+                }
+            }
+        }
+        (Marker::Local(0), tags)
+    };
+    check_tags(vcs, &target, &tags).await?;
+    check_private(vcs, &target).await?;
+    check_rewritable(vcs, &target).await?;
+
+    edits.write()?;
+    let sealed = vcs
+        .finish(
+            &target,
+            Finish {
+                description: marker::apply(target.commit.description(), &marker),
+                tags: tags.iter().map(|t| annotation(t, "")).collect(),
+                drop_tags: vec![],
+                operation: format!("bureaucrate init ({marker})"),
+            },
+        )
+        .await?;
+    println!("Sealed {} as {marker}", short(&sealed));
+    if !tags.is_empty() {
+        println!("Tags: {}", tags.join(", "));
+    }
+    Ok(())
+}

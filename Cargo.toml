@@ -1,37 +1,25 @@
 [package]
-name = "unique-versioner"
+name = "bureaucrate"
 version = "0.12.0"
-edition = "2021"
+edition = "2024"
 
 [dependencies]
-# Logging
-tracing = "0.1.35"
-tracing-subscriber = { version = "0.3.14", features = ["env-filter"] }
-
-# CLI parser
-clap = { version = "4.5", features = ["derive"] }
-
-# Project analysis
-git2 = "0.19.0"
-guppy = "0.17.7"
-semver = "1.0.12"
-camino = "1.1"
-
-# Generation
-chrono = "0.4.19"
-
-# Cargo.toml modification
-toml_edit = "0.22.20"
-
-# Error reporting
-anyhow = "1.0.58"
-
-[dependencies.jrsonnet-stdlib]
-git = "https://github.com/CertainLach/jrsonnet.git"
-rev = "a31a8ef0c0189f88ed32d84cb2dcae3b7d7861af"
-version = "0.5.0-pre96"
-
-[dependencies.jrsonnet-evaluator]
-git = "https://github.com/CertainLach/jrsonnet.git"
-rev = "a31a8ef0c0189f88ed32d84cb2dcae3b7d7861af"
-version = "0.5.0-pre96"
+anyhow = "1.0.104"
+cargo_metadata = "0.23.1"
+chrono = "0.4.45"
+clap = { version = "4.6.7", features = ["derive"] }
+dunce = "1.0.5"
+etcetera = "0.11.0"
+futures = "0.3.34"
+gix = { version = "0.88.0", default-features = false }
+glob = "0.3.4"
+jj-lib = "=0.46.0"
+pollster = "1.0.1"
+semver = "1.0.28"
+serde = { version = "1.0.229", features = ["derive"] }
+serde-saphyr = "2.1.0"
+serde_json = "1.0.154"
+toml_edit = "0.25.18"
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+whoami = "2.1.3"
