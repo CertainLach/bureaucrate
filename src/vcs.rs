@@ -91,8 +91,8 @@ impl Vcs {
             &default_backend_factories(),
             &default_working_copy_factories(),
         )?;
-        let repo = workspace.repo_loader().load_at_head().await?;
         let name = workspace.workspace_name().to_owned();
+        let repo = workspace.repo_loader().load_at_head(Some(&name)).await?;
         Ok(Self {
             workspace,
             repo,
@@ -238,7 +238,7 @@ impl Vcs {
     pub async fn target(&self) -> Result<Target> {
         let wc = self.wc().await?;
         let empty = wc
-            .parent_tree(self.repo.as_ref())
+            .parent_tree(self.repo.index())
             .await?
             .tree_ids_and_labels()
             == wc.tree().tree_ids_and_labels();
@@ -374,7 +374,7 @@ impl Vcs {
             aliases_map: &aliases,
             local_variables: HashMap::new(),
             user_email: self.settings.user_email(),
-            date_pattern_context: chrono::Local::now().into(),
+            current_time: jiff::Zoned::now(),
             default_ignored_remote: git::get_git_backend(self.repo.store())
                 .is_ok()
                 .then_some(git::REMOTE_NAME_FOR_LOCAL_GIT_REPO),
@@ -451,9 +451,9 @@ impl Vcs {
     }
 
     pub async fn changed_paths(&self, commit: &Commit) -> Result<Vec<RepoPathBuf>> {
-        let from = commit.parent_tree(self.repo.as_ref()).await?;
+        let from = commit.parent_tree(self.repo.index()).await?;
         let to = commit.tree();
-        let mut stream = from.diff_stream(&to, &EverythingMatcher);
+        let mut stream = from.diff(&to, &EverythingMatcher);
         let mut paths = vec![];
         while let Some(entry) = stream.next().await {
             entry.values?;
@@ -463,7 +463,7 @@ impl Vcs {
     }
 
     pub async fn parent_tree(&self, commit: &Commit) -> Result<MergedTree> {
-        Ok(commit.parent_tree(self.repo.as_ref()).await?)
+        Ok(commit.parent_tree(self.repo.index()).await?)
     }
 
     pub async fn read_file(&self, tree: &MergedTree, path: &RepoPath) -> Result<Option<String>> {
@@ -604,7 +604,7 @@ impl Vcs {
                 tx.repo_mut(),
                 &name,
                 self.workspace.workspace_root(),
-                &new_wc,
+                (Some(&wc), &new_wc),
             )
             .await?;
             git::export_refs(tx.repo_mut())?.failed_tags

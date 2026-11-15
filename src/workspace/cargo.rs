@@ -10,6 +10,7 @@ use super::{Edits, Kind, Package, extra_dirs, file_in, repo_path};
 
 pub const MANIFEST: &str = "Cargo.toml";
 pub const LOCK: &str = "Cargo.lock";
+const CRATES_IO: &str = "crates-io";
 const DEP_KINDS: &[&str] = &["dependencies", "dev-dependencies", "build-dependencies"];
 
 pub struct Found {
@@ -25,6 +26,26 @@ fn inherits_version(doc: &DocumentMut) -> bool {
         .and_then(|t| t.get("workspace"))
         .and_then(Item::as_bool)
         .unwrap_or(false)
+}
+
+fn missing_metadata(
+    description: Option<&str>,
+    license: Option<&str>,
+    license_file: bool,
+    registries: Option<&[String]>,
+) -> Vec<&'static str> {
+    if registries.is_some_and(|r| !r.iter().any(|r| r == CRATES_IO)) {
+        return vec![];
+    }
+    let blank = |s: Option<&str>| s.is_none_or(|s| s.trim().is_empty());
+    let mut out = vec![];
+    if blank(description) {
+        out.push("description");
+    }
+    if blank(license) && !license_file {
+        out.push("license");
+    }
+    out
 }
 
 pub fn discover(root: &Path) -> Result<Found> {
@@ -63,6 +84,12 @@ pub fn discover(root: &Path) -> Result<Found> {
                 .collect(),
             kind: Kind::Cargo { inherits_version },
             publish: !pkg.publish.as_ref().is_some_and(Vec::is_empty),
+            missing_metadata: missing_metadata(
+                pkg.description.as_deref(),
+                pkg.license.as_deref(),
+                pkg.license_file.is_some(),
+                pkg.publish.as_deref(),
+            ),
         });
     }
     manifests.sort();
@@ -287,6 +314,20 @@ mod tests {
         assert_eq!(update_req("=1.2.3", &v("1.2.4")).as_deref(), Some("=1.2.4"));
         assert_eq!(update_req("^0.3", &v("0.3.1")).as_deref(), Some("^0.3.1"));
         assert_eq!(update_req("<2", &v("1.0.0")), None);
+    }
+
+    #[test]
+    fn crates_io_metadata() {
+        assert_eq!(
+            missing_metadata(None, None, false, None),
+            vec!["description", "license"]
+        );
+        assert_eq!(
+            missing_metadata(Some(" "), None, true, Some(&["crates-io".to_owned()])),
+            vec!["description"]
+        );
+        assert!(missing_metadata(Some("x"), Some("MIT"), false, None).is_empty());
+        assert!(missing_metadata(None, None, false, Some(&["internal".to_owned()])).is_empty());
     }
 
     #[test]

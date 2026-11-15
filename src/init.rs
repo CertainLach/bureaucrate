@@ -5,7 +5,9 @@ use semver::Version;
 
 use crate::{
     marker::{self, Marker},
-    seal::{annotation, check_private, check_rewritable, check_tags, short, tag_name},
+    seal::{
+        annotation, check_metadata, check_private, check_rewritable, check_tags, short, tag_name,
+    },
     vcs::{Finish, Vcs},
     workspace::{Edits, Package, Workspace},
 };
@@ -81,6 +83,7 @@ pub async fn run(vcs: &mut Vcs, opts: Opts) -> Result<()> {
         }
         (Marker::Local(0), tags)
     };
+    check_metadata(published.iter().copied())?;
     check_tags(vcs, &target, &tags).await?;
     check_private(vcs, &target).await?;
     check_rewritable(vcs, &target).await?;

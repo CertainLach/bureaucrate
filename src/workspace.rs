@@ -27,6 +27,7 @@ pub struct Package {
     pub deps: Vec<String>,
     pub kind: Kind,
     pub publish: bool,
+    pub missing_metadata: Vec<&'static str>,
 }
 
 impl Package {
@@ -58,6 +59,7 @@ impl Package {
             deps: deps.iter().map(|d| (*d).to_owned()).collect(),
             kind,
             publish,
+            missing_metadata: vec![],
         }
     }
 }

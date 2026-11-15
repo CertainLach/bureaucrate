@@ -82,6 +82,21 @@ pub async fn check_private(vcs: &Vcs, target: &Target) -> Result<()> {
     Ok(())
 }
 
+pub fn check_metadata<'a>(packages: impl IntoIterator<Item = &'a Package>) -> Result<()> {
+    let missing: Vec<String> = packages
+        .into_iter()
+        .filter(|p| !p.missing_metadata.is_empty())
+        .map(|p| format!("{} ({})", p.name, p.missing_metadata.join(", ")))
+        .collect();
+    if !missing.is_empty() {
+        bail!(
+            "crates.io requires description and license (or license-file), missing in: {}",
+            missing.join(", ")
+        );
+    }
+    Ok(())
+}
+
 fn version_only(a: &str, b: &str) -> bool {
     let a: Vec<&str> = a.lines().collect();
     let b: Vec<&str> = b.lines().collect();
@@ -317,7 +332,7 @@ pub async fn run(vcs: &mut Vcs, opts: Opts) -> Result<()> {
         return Ok(());
     }
 
-    let date = chrono::Utc::now().format("%Y-%m-%d").to_string();
+    let date = jiff::Timestamp::now().strftime("%Y-%m-%d").to_string();
     let versions: BTreeMap<String, Version> = releases
         .iter()
         .map(|(n, r)| (n.clone(), r.to.clone()))
@@ -424,6 +439,7 @@ pub async fn run(vcs: &mut Vcs, opts: Opts) -> Result<()> {
             Marker::Global(_) => t.starts_with('v'),
         })
         .collect();
+    check_metadata(releases.keys().filter_map(|n| ws.package(n)))?;
     check_tags(vcs, &target, &tags).await?;
     check_private(vcs, &target).await?;
 
@@ -525,5 +541,17 @@ mod tests {
         assert_eq!(bump_of(&bumps, "web"), Bump::Major);
         assert_eq!(bumps["web"].1, vec!["co-located with @x/web".to_owned()]);
         assert_eq!(bump_of(&bumps, "core"), Bump::None);
+    }
+
+    #[test]
+    fn metadata_required() {
+        let mut packages = packages();
+        packages[0].missing_metadata = vec!["description", "license"];
+        packages[3].missing_metadata = vec!["license"];
+        assert_eq!(
+            check_metadata(&packages).unwrap_err().to_string(),
+            "crates.io requires description and license (or license-file), missing in: core (description, license), cli (license)"
+        );
+        assert!(check_metadata(&packages[1..3]).is_ok());
     }
 }

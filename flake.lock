@@ -1,5 +1,19 @@
 {
   "nodes": {
+    "crane": {
+      "locked": {
+        "lastModified": 1793836618,
+        "owner": "ipetkov",
+        "repo": "crane",
+        "rev": "79fd63528501446749c09f08cad486a58c7d173e",
+        "type": "github"
+      },
+      "original": {
+        "owner": "ipetkov",
+        "repo": "crane",
+        "type": "github"
+      }
+    },
     "flake-parts": {
       "inputs": {
         "nixpkgs-lib": [
@@ -21,10 +35,10 @@
     },
     "nixpkgs": {
       "locked": {
-        "lastModified": 1793820991,
+        "lastModified": 1794777316,
         "owner": "nixos",
         "repo": "nixpkgs",
-        "rev": "f7e804372523bedd74d273b173de45c8e02c6d9a",
+        "rev": "1f6f9ad4cb32d97b726f82701032b7e09a63b5f8",
         "type": "github"
       },
       "original": {
@@ -36,9 +50,11 @@
     },
     "root": {
       "inputs": {
+        "crane": "crane",
         "flake-parts": "flake-parts",
         "nixpkgs": "nixpkgs",
-        "rust-overlay": "rust-overlay"
+        "rust-overlay": "rust-overlay",
+        "shelly": "shelly"
       }
     },
     "rust-overlay": {
@@ -48,15 +64,29 @@
         ]
       },
       "locked": {
-        "lastModified": 1793782363,
+        "lastModified": 1794733384,
         "owner": "oxalica",
         "repo": "rust-overlay",
-        "rev": "7fcafdf6f0761462d68012aba6a627be3f008d68",
+        "rev": "67f1944c7c99d8dbb57fa3d83043bc0a92cbcc56",
         "type": "github"
       },
       "original": {
         "owner": "oxalica",
         "repo": "rust-overlay",
+        "type": "github"
+      }
+    },
+    "shelly": {
+      "locked": {
+        "lastModified": 1793404176,
+        "owner": "CertainLach",
+        "repo": "shelly",
+        "rev": "69940450091885fab17a5e6e06428a2d3edfd4c0",
+        "type": "github"
+      },
+      "original": {
+        "owner": "CertainLach",
+        "repo": "shelly",
         "type": "github"
       }
     }

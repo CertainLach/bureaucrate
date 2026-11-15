@@ -9,29 +9,30 @@
       url = "github:oxalica/rust-overlay";
       inputs.nixpkgs.follows = "nixpkgs";
     };
+    crane.url = "github:ipetkov/crane";
+    shelly.url = "github:CertainLach/shelly";
   };
   outputs =
     inputs@{
       nixpkgs,
       flake-parts,
       rust-overlay,
+      crane,
+      shelly,
       ...
     }:
     flake-parts.lib.mkFlake { inherit inputs; } {
+      imports = [ shelly.flakeModule ];
       systems = nixpkgs.lib.systems.flakeExposed;
       perSystem =
         {
           system,
           pkgs,
-          lib,
           ...
         }:
         let
           toolchain = pkgs.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml;
-          rustPlatform = pkgs.makeRustPlatform {
-            cargo = toolchain;
-            rustc = toolchain;
-          };
+          craneLib = (crane.mkLib pkgs).overrideToolchain toolchain;
         in
         {
           _module.args.pkgs = import nixpkgs {
@@ -39,22 +40,13 @@
             overlays = [ rust-overlay.overlays.default ];
           };
           formatter = pkgs.alejandra;
-          packages.default = rustPlatform.buildRustPackage (finalAttrs: {
-            pname = "bureaucrate";
-            version = (lib.importTOML ./Cargo.toml).package.version;
-            src = lib.fileset.toSource {
-              root = ./.;
-              fileset = lib.fileset.unions [
-                ./Cargo.toml
-                ./Cargo.lock
-                ./src
-              ];
-            };
-            cargoLock.lockFile = ./Cargo.lock;
-            meta.mainProgram = finalAttrs.pname;
-          });
-          devShells.default = pkgs.mkShell {
-            packages = [ toolchain ];
+          packages.default = craneLib.buildPackage {
+            src = craneLib.cleanCargoSource ./.;
+            strictDeps = true;
+            meta.mainProgram = "bureaucrate";
+          };
+          shelly.shells.default = {
+            factory = craneLib.devShell;
           };
         };
     };

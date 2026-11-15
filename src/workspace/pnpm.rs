@@ -91,6 +91,7 @@ pub fn read(root: &Path, dir: &Path) -> Result<Option<Package>> {
             .collect(),
         kind: Kind::Pnpm,
         publish: true,
+        missing_metadata: vec![],
     }))
 }
 
