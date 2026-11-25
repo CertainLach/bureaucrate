@@ -23,14 +23,14 @@ use jj_lib::{
     object_id::ObjectId as _,
     op_store::{RefTarget, RemoteRef},
     ref_name::{RefName, RemoteRefSymbol, WorkspaceNameBuf},
-    repo::{ReadonlyRepo, Repo as _},
+    repo::{ReadonlyRepo, Repo},
     repo_path::{RepoPath, RepoPathBuf},
     revset::{
         self, ResolvedRevsetExpression, RevsetAliasesMap, RevsetDiagnostics, RevsetExpression,
         RevsetExtensions, RevsetFilterPredicate, RevsetParseContext, RevsetStreamExt as _,
-        RevsetWorkspaceContext, SymbolResolver,
+        RevsetWorkspaceContext, SymbolResolver, UserRevsetExpression,
     },
-    settings::{HumanByteSize, SignBehavior, SignSettings, UserSettings},
+    settings::{HumanByteSize, SignBehavior, UserSettings},
     str_util::{StringExpression, StringPattern},
     ui_path::RepoPathUiConverter,
     working_copy::{SnapshotOptions, WorkingCopyFreshness},
@@ -302,51 +302,78 @@ impl Vcs {
         Ok(heads)
     }
 
-    async fn unsigned(&self, target: &Commit) -> Result<Vec<CommitId>> {
-        let sign_settings = SignSettings {
-            behavior: SignBehavior::Own,
-            user_email: self.settings.user_email().to_owned(),
-        };
-        let target_expr = ResolvedRevsetExpression::commit(target.id().clone());
-        let published = ResolvedRevsetExpression::commits(self.published_heads())
-            .union(&ResolvedRevsetExpression::root());
-        let tagged = ResolvedRevsetExpression::commits(self.tagged_elsewhere(target).await?);
-        let collect = async |expr: Arc<ResolvedRevsetExpression>| -> Result<Vec<CommitId>> {
-            let revset = expr.evaluate(self.repo.as_ref())?;
-            let commits: Vec<Commit> = revset
-                .stream()
-                .commits(self.repo.store())
-                .try_collect()
-                .await?;
-            Ok(commits
-                .into_iter()
-                .filter(|c| !c.is_signed() && sign_settings.should_sign(c.store_commit()))
-                .map(|c| c.id().clone())
-                .collect())
-        };
-        let skipped = collect(
-            published
-                .range(&tagged)
-                .intersection(&target_expr.ancestors()),
-        )
-        .await?;
+    fn sign_on_push_revset(&self) -> Result<String> {
+        if let Some(text) = self
+            .settings
+            .get_string("revsets.git-sign-on-push")
+            .optional()?
+        {
+            return Ok(text);
+        }
+        let legacy = self.settings.get_bool("git.sign-on-push")?;
+        Ok(if legacy { "~signed() & mine()" } else { "none()" }.to_owned())
+    }
+
+    async fn sign_on_push(
+        &self,
+        repo: &dyn Repo,
+        sealed: &Commit,
+        tagged: Vec<CommitId>,
+    ) -> Result<Vec<CommitId>> {
+        let text = self.sign_on_push_revset()?;
+        let key = "revsets.git-sign-on-push";
+        let sealed_expr = RevsetExpression::commit(sealed.id().clone());
+        let published =
+            RevsetExpression::commits(self.published_heads()).union(&RevsetExpression::root());
+        let tagged = RevsetExpression::commits(tagged);
+        let skipped = self
+            .user_revset(
+                repo,
+                key,
+                &text,
+                &published
+                    .range(&tagged)
+                    .intersection(&sealed_expr.ancestors()),
+            )
+            .await?;
         if !skipped.is_empty() {
             tracing::warn!(
-                "{} unsigned commit(s) below existing local tags won't be signed",
+                "{} commit(s) below existing local tags won't be signed",
                 skipped.len()
             );
         }
-        collect(
-            published
-                .union(&tagged)
-                .range(&target_expr)
-                .minus(&target_expr),
-        )
-        .await
+        let commits = self
+            .user_revset(
+                repo,
+                key,
+                &text,
+                &published.union(&tagged).range(&sealed_expr),
+            )
+            .await?;
+        Ok(commits.into_iter().map(|c| c.id().clone()).collect())
     }
 
     pub async fn private_commits(&self, target: &Commit) -> Result<Vec<Commit>> {
         let text = self.settings.get_string("git.private-commits")?;
+        let unpublished = RevsetExpression::commits(self.published_heads())
+            .union(&RevsetExpression::root())
+            .range(&RevsetExpression::commit(target.id().clone()));
+        self.user_revset(
+            self.repo.as_ref(),
+            "git.private-commits",
+            &text,
+            &unpublished,
+        )
+        .await
+    }
+
+    async fn user_revset(
+        &self,
+        repo: &dyn Repo,
+        key: &str,
+        text: &str,
+        within: &Arc<UserRevsetExpression>,
+    ) -> Result<Vec<Commit>> {
         let mut aliases = RevsetAliasesMap::new();
         for layer in self.settings.config().layers() {
             let Ok(Some(table)) = layer.look_up_table("revset-aliases") else {
@@ -385,13 +412,9 @@ impl Vcs {
                 workspace_name: &self.name,
             }),
         };
-        let private = revset::parse(&mut RevsetDiagnostics::new(), &text, &context)
-            .with_context(|| format!("git.private-commits = {text:?}"))?;
-        let unpublished = RevsetExpression::commits(self.published_heads())
-            .union(&RevsetExpression::root())
-            .range(&RevsetExpression::commit(target.id().clone()));
-        let repo = self.repo.as_ref();
-        let resolved = private.intersection(&unpublished).resolve_user_expression(
+        let parsed = revset::parse(&mut RevsetDiagnostics::new(), text, &context)
+            .with_context(|| format!("{key} = {text:?}"))?;
+        let resolved = parsed.intersection(within).resolve_user_expression(
             repo,
             &SymbolResolver::new(repo, extensions.symbol_resolvers()),
         )?;
@@ -504,43 +527,11 @@ impl Vcs {
 
     pub async fn finish(&mut self, target: &Target, finish: Finish) -> Result<Commit> {
         let wc_tree = self.snapshot().await?;
-        let sign = self.settings.get_bool("git.sign-on-push")?;
-        if sign && !self.repo.store().signer().can_sign() {
-            bail!("git.sign-on-push is set, but no signing.backend is configured");
-        }
-        let to_sign = if sign {
-            self.unsigned(&target.commit).await?
-        } else {
-            vec![]
-        };
-        let behavior = if sign {
-            SignBehavior::Own
-        } else {
-            self.settings.sign_settings().behavior
-        };
+        let behavior = self.settings.sign_settings().behavior;
+        let tagged = self.tagged_elsewhere(&target.commit).await?;
         let name = self.name.clone();
         let mut tx = self.repo.start_transaction();
         tx.set_workspace_name(&name);
-        let mut rewritten = HashMap::new();
-        if !to_sign.is_empty() {
-            tx.repo_mut()
-                .transform_descendants(to_sign.clone(), async |rewriter| {
-                    let old = rewriter.old_commit().id().clone();
-                    let behavior = if to_sign.contains(&old) {
-                        SignBehavior::Own
-                    } else {
-                        SignBehavior::Keep
-                    };
-                    let new = rewriter
-                        .reparent()
-                        .set_sign_behavior(behavior)
-                        .write()
-                        .await?;
-                    rewritten.insert(old, new);
-                    Ok(())
-                })
-                .await?;
-        }
         let wc_id = tx
             .repo()
             .view()
@@ -548,9 +539,6 @@ impl Vcs {
             .cloned()
             .ok_or_else(|| anyhow!("workspace has no working-copy commit"))?;
         let wc = tx.repo().store().get_commit_async(&wc_id).await?;
-        let target_commit = rewritten
-            .remove(target.commit.id())
-            .unwrap_or_else(|| target.commit.clone());
         let (sealed, new_wc) = if target.is_wc {
             let sealed = tx
                 .repo_mut()
@@ -570,7 +558,7 @@ impl Vcs {
         } else {
             let sealed = tx
                 .repo_mut()
-                .rewrite_commit(&target_commit)
+                .rewrite_commit(&target.commit)
                 .set_tree(wc_tree.clone())
                 .set_description(finish.description)
                 .set_sign_behavior(behavior)
@@ -586,7 +574,41 @@ impl Vcs {
             let new_wc = tx.repo().store().get_commit_async(&id).await?;
             (sealed, new_wc)
         };
-        let sign_tags = matches!(behavior, SignBehavior::Own | SignBehavior::Force)
+        let to_sign = self.sign_on_push(tx.repo(), &sealed, tagged).await?;
+        let (sealed, new_wc) = if to_sign.is_empty() {
+            (sealed, new_wc)
+        } else {
+            if !self.repo.store().signer().can_sign() {
+                bail!(
+                    "revsets.git-sign-on-push matches {} commit(s), but no signing.backend is configured",
+                    to_sign.len()
+                );
+            }
+            let mut rewritten = HashMap::new();
+            tx.repo_mut()
+                .transform_descendants(to_sign.clone(), async |rewriter| {
+                    let old = rewriter.old_commit().id().clone();
+                    let behavior = if to_sign.contains(&old) {
+                        SignBehavior::Force
+                    } else {
+                        SignBehavior::Keep
+                    };
+                    let new = rewriter
+                        .reparent()
+                        .set_sign_behavior(behavior)
+                        .write()
+                        .await?;
+                    rewritten.insert(old, new);
+                    Ok(())
+                })
+                .await?;
+            tx.repo_mut().rebase_descendants().await?;
+            let sealed = rewritten.remove(sealed.id()).unwrap_or(sealed);
+            let new_wc = rewritten.remove(new_wc.id()).unwrap_or(new_wc);
+            (sealed, new_wc)
+        };
+        let sign_tags = (sealed.is_signed()
+            || matches!(behavior, SignBehavior::Own | SignBehavior::Force))
             && self.repo.store().signer().can_sign();
         let annotated = self.write_tags(&sealed, &finish.tags, sign_tags)?;
         for tag in &finish.drop_tags {
