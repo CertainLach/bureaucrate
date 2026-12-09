@@ -10,6 +10,7 @@ mod changelog;
 mod commit;
 mod init;
 mod marker;
+mod prompt;
 mod seal;
 mod vcs;
 mod workspace;

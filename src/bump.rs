@@ -6,6 +6,7 @@ use semver::{BuildMetadata, Prerelease, Version};
 pub enum Bump {
     #[default]
     None,
+    PatchIndividual,
     Patch,
     Minor,
     Major,
@@ -15,6 +16,7 @@ impl fmt::Display for Bump {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::None => "none",
+            Self::PatchIndividual => "patch-individual",
             Self::Patch => "patch",
             Self::Minor => "minor",
             Self::Major => "major",
@@ -23,6 +25,19 @@ impl fmt::Display for Bump {
 }
 
 impl Bump {
+    pub const ALL: [Self; 5] = [
+        Self::None,
+        Self::PatchIndividual,
+        Self::Patch,
+        Self::Minor,
+        Self::Major,
+    ];
+    pub const BASIC: [Self; 4] = [Self::None, Self::Patch, Self::Minor, Self::Major];
+
+    pub fn propagates(self) -> bool {
+        self >= Self::Patch
+    }
+
     pub fn apply(&self, ver: &Version) -> Version {
         if self == &Self::None {
             return ver.clone();
@@ -39,7 +54,7 @@ impl Bump {
                     pre: Prerelease::EMPTY,
                     build: BuildMetadata::EMPTY,
                 },
-                Self::Minor | Self::Patch => Version {
+                Self::Minor | Self::Patch | Self::PatchIndividual => Version {
                     major: 0,
                     minor: ver.minor,
                     patch: ver.patch + 1,
@@ -64,7 +79,7 @@ impl Bump {
                     pre: Prerelease::EMPTY,
                     build: BuildMetadata::EMPTY,
                 },
-                Self::Patch => Version {
+                Self::Patch | Self::PatchIndividual => Version {
                     major: ver.major,
                     minor: ver.minor,
                     patch: ver.patch + 1,
@@ -107,6 +122,7 @@ mod tests {
         assert_eq!(Bump::Major.apply(&v("0.3.2")), v("0.4.0"));
         assert_eq!(Bump::Minor.apply(&v("0.3.2")), v("0.3.3"));
         assert_eq!(Bump::Patch.apply(&v("0.3.2")), v("0.3.3"));
+        assert_eq!(Bump::PatchIndividual.apply(&v("0.3.2")), v("0.3.3"));
         assert_eq!(Bump::None.apply(&v("0.3.2")), v("0.3.2"));
     }
 
@@ -115,6 +131,7 @@ mod tests {
         assert_eq!(Bump::Major.apply(&v("1.2.3")), v("2.0.0"));
         assert_eq!(Bump::Minor.apply(&v("1.2.3")), v("1.3.0"));
         assert_eq!(Bump::Patch.apply(&v("1.2.3")), v("1.2.4"));
+        assert_eq!(Bump::PatchIndividual.apply(&v("1.2.3")), v("1.2.4"));
     }
 
     #[test]

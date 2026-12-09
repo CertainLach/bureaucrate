@@ -25,6 +25,7 @@ const ALIASES: &[(&str, &str)] = &[
 ];
 const BREAKING: &[&str] = &["BREAKING CHANGE: ", "BREAKING-CHANGE: "];
 const PRODUCT: &[&str] = &["PRODUCT: "];
+const INDIVIDUAL: &[&str] = &["docs", "test", "ci", "chore", "style", "refactor", "build"];
 
 impl Change {
     pub fn parse(message: &str) -> Self {
@@ -63,6 +64,8 @@ impl Change {
             Bump::Major
         } else if self.is("feat") {
             Bump::Minor
+        } else if INDIVIDUAL.iter().any(|k| self.is(k)) {
+            Bump::PatchIndividual
         } else {
             Bump::Patch
         }
@@ -193,6 +196,21 @@ mod tests {
         assert_eq!(c.product.as_deref(), Some("new thing"));
         assert_eq!(c.body.as_deref(), Some("why"));
         assert_eq!(c.bump(), Bump::Major);
+    }
+
+    #[test]
+    fn individual_kinds() {
+        for msg in [
+            "docs: x",
+            "refactor(core): x",
+            "build: x",
+            "Merge branch 'x'",
+        ] {
+            assert_eq!(Change::parse(msg).bump(), Bump::PatchIndividual, "{msg:?}");
+        }
+        assert_eq!(Change::parse("fix: x").bump(), Bump::Patch);
+        assert_eq!(Change::parse("perf: x").bump(), Bump::Patch);
+        assert_eq!(Change::parse("chore!: x").bump(), Bump::Major);
     }
 
     #[test]

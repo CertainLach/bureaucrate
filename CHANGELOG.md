@@ -2,6 +2,16 @@
 
 <!-- bureaucrate goes here -->
 
+## [v0.12.3] 2026-12-09
+
+### Added features
+
+- Interactive mode
+
+### Bugfixes
+
+- History merging
+
 ## [v0.12.2] 2026-11-25
 
 ### Bugfixes

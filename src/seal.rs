@@ -9,6 +9,7 @@ use crate::{
     changelog::{self, Dependency},
     commit::Change,
     marker::{self, Marker},
+    prompt,
     vcs::{Finish, Tag, Target, Vcs},
     workspace::{CHANGELOG, Edits, Package, Workspace, file_in, is_generated, is_manifest},
 };
@@ -19,6 +20,8 @@ pub struct Opts {
     dry_run: bool,
     #[arg(long)]
     version: Option<Version>,
+    #[arg(short, long)]
+    interactive: bool,
 }
 
 pub fn short(commit: &Commit) -> String {
@@ -136,14 +139,24 @@ async fn relevant_paths(vcs: &Vcs, commit: &Commit) -> Result<Vec<RepoPathBuf>> 
     Ok(out)
 }
 
-fn propagate(packages: &[Package], bumps: &mut BTreeMap<String, (Bump, Vec<String>)>) {
+fn propagate(
+    packages: &[Package],
+    bumps: &mut BTreeMap<String, (Bump, Vec<String>)>,
+    overrides: &BTreeMap<String, Bump>,
+) {
+    for (name, bump) in overrides {
+        bumps.insert(name.clone(), (*bump, vec!["set interactively".to_owned()]));
+    }
     loop {
         let mut changed = false;
         for p in packages {
+            if overrides.contains_key(&p.name) {
+                continue;
+            }
             let bumped: Vec<&String> = p
                 .deps
                 .iter()
-                .filter(|d| bumps.get(*d).is_some_and(|(b, _)| *b > Bump::None))
+                .filter(|d| bumps.get(*d).is_some_and(|(b, _)| b.propagates()))
                 .collect();
             let current = bumps.get(&p.name).map_or(Bump::None, |(b, _)| *b);
             let sibling = packages
@@ -156,7 +169,7 @@ fn propagate(packages: &[Package], bumps: &mut BTreeMap<String, (Bump, Vec<Strin
                 continue;
             }
             let entry = bumps.entry(p.name.clone()).or_default();
-            if !bumped.is_empty() && entry.0 == Bump::None {
+            if !bumped.is_empty() && entry.0 < Bump::Patch {
                 entry.0 = Bump::Patch;
                 changed = true;
             }
@@ -189,6 +202,16 @@ struct Release {
     bump: Bump,
     reasons: Vec<String>,
     changes: Vec<usize>,
+}
+
+impl Release {
+    fn summary(&self, name: &str) -> String {
+        let from = self
+            .from
+            .as_ref()
+            .map_or("new".to_owned(), ToString::to_string);
+        format!("{name}: {from} -> {} ({})", self.to, self.bump)
+    }
 }
 
 pub async fn run(vcs: &mut Vcs, opts: Opts) -> Result<()> {
@@ -290,7 +313,7 @@ pub async fn run(vcs: &mut Vcs, opts: Opts) -> Result<()> {
     let mut releases: BTreeMap<String, Release> = BTreeMap::new();
     let next = match &base.marker {
         Marker::Local(serial) => {
-            let mut bumps: BTreeMap<String, (Bump, Vec<String>)> = BTreeMap::new();
+            let mut from_changes: BTreeMap<String, (Bump, Vec<String>)> = BTreeMap::new();
             for (name, idxs) in &touched {
                 let bump = idxs
                     .iter()
@@ -298,39 +321,70 @@ pub async fn run(vcs: &mut Vcs, opts: Opts) -> Result<()> {
                     .max()
                     .unwrap_or_default();
                 let reason = format!("{} change(s), {bump} bump", idxs.len());
-                bumps.insert(name.clone(), (bump, vec![reason]));
+                from_changes.insert(name.clone(), (bump, vec![reason]));
             }
-            propagate(&ws.packages, &mut bumps);
-            for (name, (bump, reasons)) in bumps {
-                let pkg = ws
-                    .package(&name)
-                    .expect("bumps only name workspace packages");
-                if bump == Bump::None || !pkg.publish {
-                    continue;
+            let mut overrides: BTreeMap<String, Bump> = BTreeMap::new();
+            loop {
+                let mut bumps = from_changes.clone();
+                propagate(&ws.packages, &mut bumps, &overrides);
+                releases.clear();
+                for (name, (bump, reasons)) in bumps {
+                    let pkg = ws
+                        .package(&name)
+                        .expect("bumps only name workspace packages");
+                    if bump == Bump::None || !pkg.publish {
+                        continue;
+                    }
+                    let from = base_versions.get(&name).cloned();
+                    let mut to = match &from {
+                        Some(from) => bump.apply(from),
+                        None => pkg.version.clone(),
+                    };
+                    if previous.is_none() && pkg.version > to {
+                        to = pkg.version.clone();
+                    }
+                    releases.insert(
+                        name.clone(),
+                        Release {
+                            from,
+                            to,
+                            bump,
+                            reasons,
+                            changes: touched.get(&name).cloned().unwrap_or_default(),
+                        },
+                    );
                 }
-                let from = base_versions.get(&name).cloned();
-                let mut to = match &from {
-                    Some(from) => bump.apply(from),
-                    None => pkg.version.clone(),
+                if !opts.interactive {
+                    break;
+                }
+                let published: Vec<&Package> = ws.published().collect();
+                let mut options = vec!["Seal".to_owned()];
+                options.extend(published.iter().map(|p| match releases.get(&p.name) {
+                    Some(r) => format!("{} [{}]", r.summary(&p.name), r.reasons.join("; ")),
+                    None => format!("{}: unchanged", p.name),
+                }));
+                let picked = prompt::pick("Pick a package to change its bump", options)?;
+                let Some(pkg) = picked.checked_sub(1).map(|i| published[i]) else {
+                    break;
                 };
-                if previous.is_none() && pkg.version > to {
-                    to = pkg.version.clone();
+                let current = releases.get(&pkg.name).map_or(Bump::None, |r| r.bump);
+                let bump = prompt::bump(
+                    &format!("Bump for {}", pkg.name),
+                    &Bump::ALL,
+                    current,
+                    base_versions.get(&pkg.name),
+                )?;
+                if bump != current {
+                    overrides.insert(pkg.name.clone(), bump);
                 }
-                releases.insert(
-                    name.clone(),
-                    Release {
-                        from,
-                        to,
-                        bump,
-                        reasons,
-                        changes: touched.get(&name).cloned().unwrap_or_default(),
-                    },
-                );
             }
             Marker::Local(serial + 1)
         }
         Marker::Global(from) => {
-            let bump = changes.iter().map(Change::bump).max().unwrap_or_default();
+            let mut bump = changes.iter().map(Change::bump).max().unwrap_or_default();
+            if opts.interactive && opts.version.is_none() {
+                bump = prompt::bump(&format!("Bump for {from}"), &Bump::BASIC, bump, Some(from))?;
+            }
             if bump == Bump::None && opts.version.is_none() {
                 println!(
                     "Nothing to seal since {} ({})",
@@ -496,11 +550,7 @@ pub async fn run(vcs: &mut Vcs, opts: Opts) -> Result<()> {
     println!("Base: {} ({})", short(&base.commit), base.marker);
     println!("Seal: {next}");
     for (name, r) in &releases {
-        let from = r
-            .from
-            .as_ref()
-            .map_or("new".to_owned(), ToString::to_string);
-        println!("  {name}: {from} -> {} ({})", r.to, r.bump);
+        println!("  {}", r.summary(name));
         for reason in &r.reasons {
             println!("    {reason}");
         }
@@ -559,7 +609,7 @@ mod tests {
     #[test]
     fn through_unpublished_crate() {
         let mut bumps = BTreeMap::from([("core".to_owned(), (Bump::Minor, vec![]))]);
-        propagate(&packages(), &mut bumps);
+        propagate(&packages(), &mut bumps, &BTreeMap::new());
         assert_eq!(bump_of(&bumps, "web"), Bump::Patch);
         assert_eq!(bump_of(&bumps, "@x/web"), Bump::Patch);
         assert_eq!(bump_of(&bumps, "cli"), Bump::None);
@@ -569,10 +619,45 @@ mod tests {
     #[test]
     fn colocated_share_bump() {
         let mut bumps = BTreeMap::from([("@x/web".to_owned(), (Bump::Major, vec![]))]);
-        propagate(&packages(), &mut bumps);
+        propagate(&packages(), &mut bumps, &BTreeMap::new());
         assert_eq!(bump_of(&bumps, "web"), Bump::Major);
         assert_eq!(bumps["web"].1, vec!["co-located with @x/web".to_owned()]);
         assert_eq!(bump_of(&bumps, "core"), Bump::None);
+    }
+
+    #[test]
+    fn individual_patch_skips_dependents() {
+        let mut bumps = BTreeMap::from([("core".to_owned(), (Bump::PatchIndividual, vec![]))]);
+        propagate(&packages(), &mut bumps, &BTreeMap::new());
+        assert_eq!(bump_of(&bumps, "web"), Bump::None);
+        assert_eq!(bump_of(&bumps, "@x/web"), Bump::None);
+
+        let mut bumps = BTreeMap::from([("@x/web".to_owned(), (Bump::PatchIndividual, vec![]))]);
+        propagate(&packages(), &mut bumps, &BTreeMap::new());
+        assert_eq!(bump_of(&bumps, "web"), Bump::PatchIndividual);
+
+        let mut bumps = BTreeMap::from([
+            ("core".to_owned(), (Bump::Patch, vec![])),
+            ("web".to_owned(), (Bump::PatchIndividual, vec![])),
+        ]);
+        propagate(&packages(), &mut bumps, &BTreeMap::new());
+        assert_eq!(bump_of(&bumps, "web"), Bump::Patch);
+        assert_eq!(bump_of(&bumps, "@x/web"), Bump::Patch);
+    }
+
+    #[test]
+    fn overrides_are_kept() {
+        let mut bumps = BTreeMap::from([("core".to_owned(), (Bump::Minor, vec![]))]);
+        let overrides = BTreeMap::from([
+            ("web".to_owned(), Bump::None),
+            ("cli".to_owned(), Bump::Major),
+        ]);
+        propagate(&packages(), &mut bumps, &overrides);
+        assert_eq!(bump_of(&bumps, "core"), Bump::Minor);
+        assert_eq!(bump_of(&bumps, "web"), Bump::None);
+        assert_eq!(bump_of(&bumps, "@x/web"), Bump::None);
+        assert_eq!(bump_of(&bumps, "cli"), Bump::Major);
+        assert_eq!(bumps["cli"].1, vec!["set interactively".to_owned()]);
     }
 
     #[test]

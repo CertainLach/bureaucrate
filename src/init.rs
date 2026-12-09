@@ -4,7 +4,9 @@ use anyhow::{Result, bail};
 use semver::Version;
 
 use crate::{
+    bump::Bump,
     marker::{self, Marker},
+    prompt,
     seal::{
         annotation, check_metadata, check_private, check_rewritable, check_tags, short, tag_name,
     },
@@ -21,6 +23,8 @@ pub struct Opts {
     local: bool,
     #[arg(long, requires = "global")]
     version: Option<Version>,
+    #[arg(short, long)]
+    interactive: bool,
 }
 
 pub async fn run(vcs: &mut Vcs, opts: Opts) -> Result<()> {
@@ -41,15 +45,8 @@ pub async fn run(vcs: &mut Vcs, opts: Opts) -> Result<()> {
 
     let mut edits = Edits::new(vcs.root());
     let (marker, tags) = if opts.global {
-        let version = match opts.version {
-            Some(version) => {
-                let versions: BTreeMap<String, Version> = published
-                    .iter()
-                    .map(|p| (p.name.clone(), version.clone()))
-                    .collect();
-                ws.set_versions(&mut edits, &versions)?;
-                version
-            }
+        let (version, set) = match opts.version {
+            Some(version) => (version, true),
             None => {
                 let mismatched: Vec<String> = published
                     .iter()
@@ -64,15 +61,49 @@ pub async fn run(vcs: &mut Vcs, opts: Opts) -> Result<()> {
                         mismatched.join(", ")
                     );
                 }
-                first.version.clone()
+                let bump = if opts.interactive {
+                    prompt::bump(
+                        &format!("Bump {} before sealing", first.version),
+                        &Bump::BASIC,
+                        Bump::None,
+                        Some(&first.version),
+                    )?
+                } else {
+                    Bump::None
+                };
+                (bump.apply(&first.version), bump != Bump::None)
             }
         };
+        if set {
+            let versions: BTreeMap<String, Version> = published
+                .iter()
+                .map(|p| (p.name.clone(), version.clone()))
+                .collect();
+            ws.set_versions(&mut edits, &versions)?;
+        }
         let tags = vec![format!("v{version}")];
         (Marker::Global(version), tags)
     } else {
+        let mut versions: BTreeMap<String, Version> = BTreeMap::new();
+        if opts.interactive {
+            for p in &published {
+                let bump = prompt::bump(
+                    &format!("Bump {} {} before sealing", p.name, p.version),
+                    &Bump::BASIC,
+                    Bump::None,
+                    Some(&p.version),
+                )?;
+                if bump != Bump::None {
+                    versions.insert(p.name.clone(), bump.apply(&p.version));
+                }
+            }
+        }
+        if !versions.is_empty() {
+            ws.set_versions(&mut edits, &versions)?;
+        }
         let mut tags = vec![];
         for p in &published {
-            let tag = tag_name(&p.name, &p.version);
+            let tag = tag_name(&p.name, versions.get(&p.name).unwrap_or(&p.version));
             match vcs.tag(&tag).await? {
                 None => tags.push(tag),
                 Some(tagged) if tagged.change_id() == target.commit.change_id() => tags.push(tag),
