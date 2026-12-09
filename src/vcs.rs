@@ -460,9 +460,27 @@ impl Vcs {
             .collect())
     }
 
-    pub async fn range(&self, base: &Commit, target: &Commit) -> Result<Vec<Commit>> {
-        let expr = ResolvedRevsetExpression::commit(base.id().clone())
-            .range(&ResolvedRevsetExpression::commit(target.id().clone()));
+    pub async fn first_parent_seal(
+        &self,
+        target: &Commit,
+        seals: &[Seal],
+    ) -> Result<Option<usize>> {
+        let mut commit = target.clone();
+        loop {
+            if let Some(i) = seals.iter().position(|s| s.commit.id() == commit.id()) {
+                return Ok(Some(i));
+            }
+            let Some(parent) = commit.parent_ids().first().cloned() else {
+                return Ok(None);
+            };
+            commit = self.repo.store().get_commit_async(&parent).await?;
+        }
+    }
+
+    pub async fn range(&self, bases: &[&Commit], target: &Commit) -> Result<Vec<Commit>> {
+        let expr =
+            ResolvedRevsetExpression::commits(bases.iter().map(|c| c.id().clone()).collect())
+                .range(&ResolvedRevsetExpression::commit(target.id().clone()));
         let revset = expr.evaluate(self.repo.as_ref())?;
         let mut commits: Vec<Commit> = revset
             .stream()
@@ -483,6 +501,14 @@ impl Vcs {
             paths.push(entry.path);
         }
         Ok(paths)
+    }
+
+    pub async fn file_paths(&self, tree: &MergedTree) -> Result<Vec<RepoPathBuf>> {
+        Ok(tree
+            .entries()
+            .map(|(path, value)| value.map(|_| path))
+            .try_collect()
+            .await?)
     }
 
     pub async fn parent_tree(&self, commit: &Commit) -> Result<MergedTree> {

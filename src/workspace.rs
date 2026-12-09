@@ -262,6 +262,43 @@ impl Workspace {
         Ok(out)
     }
 
+    pub fn versions_by_name(
+        &self,
+        files: &HashMap<RepoPathBuf, String>,
+    ) -> Result<HashMap<String, Version>> {
+        let root = files
+            .get(&file_in(RepoPath::root(), cargo::MANIFEST))
+            .map(String::as_str);
+        let mut out = HashMap::new();
+        for (path, text) in files {
+            let is_cargo = path
+                .components()
+                .next_back()
+                .is_some_and(|c| c.as_internal_str() == cargo::MANIFEST);
+            let name = if is_cargo {
+                cargo::name_in(text)
+            } else {
+                pnpm::name_in(text)
+            };
+            let Some(pkg) = name.and_then(|name| {
+                self.packages
+                    .iter()
+                    .find(|p| p.name == name && matches!(p.kind, Kind::Cargo { .. }) == is_cargo)
+            }) else {
+                continue;
+            };
+            let version = if is_cargo {
+                cargo::version_in(text, root)?
+            } else {
+                pnpm::version_in(text)?
+            };
+            if let Some(version) = version {
+                out.insert(pkg.name.clone(), version);
+            }
+        }
+        Ok(out)
+    }
+
     pub fn set_versions(
         &self,
         edits: &mut Edits,
@@ -360,6 +397,51 @@ mod tests {
         assert_eq!(
             ws.release_deps(ws.package("@x/web").unwrap()),
             vec!["core".to_owned()]
+        );
+    }
+
+    #[test]
+    fn versions_by_name_follow_moved_manifests() {
+        let ws = Workspace {
+            packages: vec![
+                Package::stub("jwk", "crates/jwk", &[], CARGO, true),
+                Package::stub("@x/jwk", "packages/jwk", &[], Kind::Pnpm, true),
+                Package::stub("other", "crates/other", &[], CARGO, true),
+            ],
+            cargo_manifests: vec![],
+            cargo_inheritors: vec![],
+        };
+        let file = |path: &str, text: &str| {
+            (
+                RepoPathBuf::from_relative_path(path).unwrap(),
+                text.to_owned(),
+            )
+        };
+        let files = HashMap::from([
+            file(
+                "Cargo.toml",
+                "[package]\nname = \"jwk\"\nversion.workspace = true\n\n[workspace.package]\nversion = \"0.5.0\"\n",
+            ),
+            file(
+                "js/package.json",
+                "{\"name\": \"@x/jwk\", \"version\": \"1.2.0\"}",
+            ),
+            file(
+                "npm/package.json",
+                "{\"name\": \"jwk\", \"version\": \"7.0.0\"}",
+            ),
+            file("fixtures/Cargo.toml", "not [toml"),
+            file(
+                "vendor/Cargo.toml",
+                "[package]\nname = \"vendored\"\nversion = \"9.0.0\"\n",
+            ),
+        ]);
+        assert_eq!(
+            ws.versions_by_name(&files).unwrap(),
+            HashMap::from([
+                ("jwk".to_owned(), Version::new(0, 5, 0)),
+                ("@x/jwk".to_owned(), Version::new(1, 2, 0)),
+            ])
         );
     }
 }

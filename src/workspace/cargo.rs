@@ -101,6 +101,11 @@ pub fn discover(root: &Path) -> Result<Found> {
     })
 }
 
+pub fn name_in(text: &str) -> Option<String> {
+    let doc: DocumentMut = text.parse().ok()?;
+    doc.get("package")?.get("name")?.as_str().map(str::to_owned)
+}
+
 pub fn version_in(text: &str, root: Option<&str>) -> Result<Option<Version>> {
     let doc: DocumentMut = text.parse()?;
     let Some(item) = doc.get("package").and_then(|p| p.get("version")) else {

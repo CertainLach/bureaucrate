@@ -69,15 +69,19 @@ pub async fn check_tags(vcs: &Vcs, target: &Target, tags: &[String]) -> Result<(
     Ok(())
 }
 
-pub async fn check_private(vcs: &Vcs, target: &Target) -> Result<()> {
+pub async fn check_private(vcs: &Vcs, target: &Target, warn_only: bool) -> Result<()> {
     let private = vcs.private_commits(&target.commit).await?;
     if let Some(first) = private.first() {
-        bail!(
+        let message = format!(
             "{} private commit(s) would be published, e.g. {} {}; see git.private-commits",
             private.len(),
             short(first),
             title(first)
         );
+        if !warn_only {
+            bail!(message);
+        }
+        tracing::warn!("{message}");
     }
     Ok(())
 }
@@ -192,7 +196,7 @@ pub async fn run(vcs: &mut Vcs, opts: Opts) -> Result<()> {
     let target = vcs.target().await?;
     let previous = marker::parse(target.commit.description())?;
     let mut bases = vcs.seals(&target.commit, false).await?;
-    let base = match bases.len() {
+    let (base, others) = match bases.len() {
         0 if previous.is_some() => {
             println!(
                 "Nothing to seal: {} is the initial seal",
@@ -204,15 +208,22 @@ pub async fn run(vcs: &mut Vcs, opts: Opts) -> Result<()> {
             "no sealed ancestor of {}, run `bureaucrate init` first",
             short(&target.commit)
         ),
-        1 => bases.pop().expect("one element"),
-        _ => bail!(
-            "several sealed ancestors, merge them first: {}",
-            bases
-                .iter()
-                .map(|s| short(&s.commit))
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
+        1 => (bases.pop().expect("one element"), vec![]),
+        _ => {
+            let Some(i) = vcs.first_parent_seal(&target.commit, &bases).await? else {
+                bail!(
+                    "several sealed ancestors, none on the first-parent line of {}: {}; make the sealed main line the first parent of the merge",
+                    short(&target.commit),
+                    bases
+                        .iter()
+                        .map(|s| short(&s.commit))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+            };
+            let base = bases.swap_remove(i);
+            (base, bases)
+        }
     };
     if opts.version.is_some() && !matches!(base.marker, Marker::Global(_)) {
         bail!("--version only applies to global versioning");
@@ -226,11 +237,32 @@ pub async fn run(vcs: &mut Vcs, opts: Opts) -> Result<()> {
             files.insert(path, text);
         }
     }
-    let base_versions = ws.versions_at(&files)?;
+    let mut base_versions = ws.versions_at(&files)?;
+    for other in &others {
+        let tree = other.commit.tree();
+        let mut files = HashMap::new();
+        for path in vcs.file_paths(&tree).await? {
+            if is_manifest(&path)
+                && let Some(text) = vcs.read_file(&tree, &path).await?
+            {
+                files.insert(path, text);
+            }
+        }
+        for (name, version) in ws.versions_by_name(&files)? {
+            let current = base_versions.entry(name).or_insert_with(|| version.clone());
+            if version > *current {
+                *current = version;
+            }
+        }
+    }
 
+    let bounds: Vec<&Commit> = std::iter::once(&base)
+        .chain(&others)
+        .map(|s| &s.commit)
+        .collect();
     let mut changes = vec![];
     let mut touched: BTreeMap<String, Vec<usize>> = BTreeMap::new();
-    for commit in vcs.range(&base.commit, &target.commit).await? {
+    for commit in vcs.range(&bounds, &target.commit).await? {
         let paths = relevant_paths(vcs, &commit).await?;
         let hits: Vec<&str> = ws
             .packages
@@ -441,7 +473,7 @@ pub async fn run(vcs: &mut Vcs, opts: Opts) -> Result<()> {
         .collect();
     check_metadata(releases.keys().filter_map(|n| ws.package(n)))?;
     check_tags(vcs, &target, &tags).await?;
-    check_private(vcs, &target).await?;
+    check_private(vcs, &target, opts.dry_run).await?;
 
     let mut tags_in_place = drop_tags.is_empty();
     for tag in &tags {

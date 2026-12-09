@@ -95,6 +95,11 @@ pub fn read(root: &Path, dir: &Path) -> Result<Option<Package>> {
     }))
 }
 
+pub fn name_in(text: &str) -> Option<String> {
+    let json: Value = serde_json::from_str(text).ok()?;
+    json.get("name")?.as_str().map(str::to_owned)
+}
+
 pub fn version_in(text: &str) -> Result<Option<Version>> {
     let json: Value = serde_json::from_str(text)?;
     json.get("version")

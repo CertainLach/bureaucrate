@@ -85,7 +85,7 @@ pub async fn run(vcs: &mut Vcs, opts: Opts) -> Result<()> {
     };
     check_metadata(published.iter().copied())?;
     check_tags(vcs, &target, &tags).await?;
-    check_private(vcs, &target).await?;
+    check_private(vcs, &target, false).await?;
     check_rewritable(vcs, &target).await?;
 
     edits.write()?;
