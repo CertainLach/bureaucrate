@@ -82,6 +82,7 @@ pub fn discover(root: &Path) -> Result<Found> {
                 })
                 .map(|d| d.name.clone())
                 .collect(),
+            catalog_deps: vec![],
             kind: Kind::Cargo { inherits_version },
             publish: !pkg.publish.as_ref().is_some_and(Vec::is_empty),
             missing_metadata: missing_metadata(

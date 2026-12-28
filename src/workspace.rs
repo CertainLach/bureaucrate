@@ -10,6 +10,8 @@ use semver::Version;
 mod cargo;
 mod pnpm;
 
+pub use pnpm::{CatalogKey, Catalogs, catalogs_in};
+
 pub const CHANGELOG: &str = "CHANGELOG.md";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -25,6 +27,7 @@ pub struct Package {
     pub dir: RepoPathBuf,
     pub extra_dirs: Vec<RepoPathBuf>,
     pub deps: Vec<String>,
+    pub catalog_deps: Vec<CatalogKey>,
     pub kind: Kind,
     pub publish: bool,
     pub missing_metadata: Vec<&'static str>,
@@ -57,6 +60,7 @@ impl Package {
             dir: RepoPathBuf::from_relative_path(dir).unwrap(),
             extra_dirs: vec![],
             deps: deps.iter().map(|d| (*d).to_owned()).collect(),
+            catalog_deps: vec![],
             kind,
             publish,
             missing_metadata: vec![],
@@ -102,6 +106,10 @@ fn extra_dirs(
             repo_path(root, &path)
         })
         .collect()
+}
+
+pub fn catalog_source() -> RepoPathBuf {
+    file_in(RepoPath::root(), pnpm::WORKSPACE)
 }
 
 pub fn is_manifest(path: &RepoPath) -> bool {

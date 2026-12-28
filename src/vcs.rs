@@ -31,10 +31,13 @@ use jj_lib::{
         RevsetWorkspaceContext, SymbolResolver, UserRevsetExpression,
     },
     settings::{HumanByteSize, SignBehavior, UserSettings},
+    store_factories::read_commit_backend_type,
     str_util::{StringExpression, StringPattern},
     ui_path::RepoPathUiConverter,
-    working_copy::{SnapshotOptions, WorkingCopyFreshness},
-    workspace::{DefaultWorkspaceLoaderFactory, Workspace, WorkspaceLoaderFactory as _},
+    working_copy::SnapshotOptions,
+    workspace::{
+        DefaultWorkspaceLoaderFactory, WorkingCopyFreshness, Workspace, WorkspaceLoaderFactory as _,
+    },
 };
 
 use crate::marker::{self, Marker};
@@ -190,6 +193,7 @@ impl Vcs {
             let new_wc = tx
                 .repo_mut()
                 .rewrite_commit(&wc)
+                .await
                 .set_tree(tree.clone())
                 .write()
                 .await?;
@@ -401,7 +405,7 @@ impl Vcs {
             aliases_map: &aliases,
             local_variables: HashMap::new(),
             user_email: self.settings.user_email(),
-            current_time: jiff::Zoned::now(),
+            current_time: jiff::ZonedDateTime::now(),
             default_ignored_remote: git::get_git_backend(self.repo.store())
                 .is_ok()
                 .then_some(git::REMOTE_NAME_FOR_LOCAL_GIT_REPO),
@@ -414,10 +418,13 @@ impl Vcs {
         };
         let parsed = revset::parse(&mut RevsetDiagnostics::new(), text, &context)
             .with_context(|| format!("{key} = {text:?}"))?;
-        let resolved = parsed.intersection(within).resolve_user_expression(
-            repo,
-            &SymbolResolver::new(repo, extensions.symbol_resolvers()),
-        )?;
+        let resolved = parsed
+            .intersection(within)
+            .resolve_user_expression(
+                repo,
+                &SymbolResolver::new(repo, extensions.symbol_resolvers()),
+            )
+            .await?;
         Ok(resolved
             .evaluate()?
             .stream()
@@ -569,6 +576,7 @@ impl Vcs {
             let sealed = tx
                 .repo_mut()
                 .rewrite_commit(&wc)
+                .await
                 .set_description(finish.description)
                 .set_sign_behavior(behavior)
                 .write()
@@ -585,6 +593,7 @@ impl Vcs {
             let sealed = tx
                 .repo_mut()
                 .rewrite_commit(&target.commit)
+                .await
                 .set_tree(wc_tree.clone())
                 .set_description(finish.description)
                 .set_sign_behavior(behavior)
@@ -621,6 +630,7 @@ impl Vcs {
                     };
                     let new = rewriter
                         .reparent()
+                        .await
                         .set_sign_behavior(behavior)
                         .write()
                         .await?;
@@ -836,12 +846,14 @@ fn load_settings(repo_path: &Path, workspace_root: &Path) -> Result<UserSettings
     config.add_layer(overrides);
 
     let environment: HashMap<String, String> = std::env::vars().collect();
+    let commit_backend_name = read_commit_backend_type(repo_path).ok();
     let config = jj_lib::config::resolve(
         &config,
         &ConfigResolutionContext {
             home_dir: home.as_deref(),
             repo_path: Some(repo_path),
             workspace_path: Some(workspace_root),
+            commit_backend_name: commit_backend_name.as_deref(),
             command: None,
             hostname: &hostname,
             environment: &environment,

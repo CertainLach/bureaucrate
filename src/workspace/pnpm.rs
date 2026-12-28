@@ -1,4 +1,4 @@
-use std::{fs, path::Path};
+use std::{collections::BTreeMap, fmt, fs, path::Path};
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use semver::Version;
@@ -11,10 +11,86 @@ pub const MANIFEST: &str = "package.json";
 pub const WORKSPACE: &str = "pnpm-workspace.yaml";
 const RUNTIME_DEPS: &[&str] = &["dependencies", "peerDependencies", "optionalDependencies"];
 
+const CATALOG: &str = "catalog:";
+const DEFAULT_CATALOG: &str = "default";
+
 #[derive(Deserialize, Default)]
 struct WorkspaceFile {
     #[serde(default)]
     packages: Vec<String>,
+}
+
+type Catalog = BTreeMap<String, String>;
+
+#[derive(Deserialize, Default)]
+struct CatalogFile {
+    #[serde(default)]
+    catalog: Option<Catalog>,
+    #[serde(default)]
+    catalogs: Option<BTreeMap<String, Option<Catalog>>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct CatalogKey {
+    pub catalog: String,
+    pub name: String,
+}
+
+impl fmt::Display for CatalogKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self { catalog, name } = self;
+        if catalog == DEFAULT_CATALOG {
+            write!(f, "{CATALOG} {name}")
+        } else {
+            write!(f, "{CATALOG}{catalog} {name}")
+        }
+    }
+}
+
+pub type Catalogs = BTreeMap<CatalogKey, String>;
+
+pub fn catalogs_in(text: &str) -> Result<Catalogs> {
+    let file = serde_saphyr::from_str::<Option<CatalogFile>>(text)
+        .context(WORKSPACE)?
+        .unwrap_or_default();
+    let named = file
+        .catalogs
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|(catalog, entries)| Some((catalog, entries?)));
+    Ok(file
+        .catalog
+        .map(|entries| (DEFAULT_CATALOG.to_owned(), entries))
+        .into_iter()
+        .chain(named)
+        .flat_map(|(catalog, entries)| {
+            entries.into_iter().map(move |(name, range)| {
+                let catalog = catalog.clone();
+                (CatalogKey { catalog, name }, range)
+            })
+        })
+        .collect())
+}
+
+fn catalog_deps(manifest: &Value) -> Vec<CatalogKey> {
+    let mut out: Vec<CatalogKey> = RUNTIME_DEPS
+        .iter()
+        .filter_map(|k| manifest.get(*k).and_then(Value::as_object))
+        .flatten()
+        .filter_map(|(name, spec)| {
+            let catalog = match spec.as_str()?.strip_prefix(CATALOG)?.trim() {
+                "" => DEFAULT_CATALOG,
+                catalog => catalog,
+            };
+            Some(CatalogKey {
+                catalog: catalog.to_owned(),
+                name: name.clone(),
+            })
+        })
+        .collect();
+    out.sort();
+    out.dedup();
+    out
 }
 
 pub fn discover(root: &Path) -> Result<Vec<Package>> {
@@ -89,6 +165,7 @@ pub fn read(root: &Path, dir: &Path) -> Result<Option<Package>> {
             .filter_map(|k| json.get(*k).and_then(Value::as_object))
             .flat_map(|o| o.keys().cloned())
             .collect(),
+        catalog_deps: catalog_deps(&json),
         kind: Kind::Pnpm,
         publish: true,
         missing_metadata: vec![],
@@ -182,6 +259,46 @@ mod tests {
         assert_eq!(
             out,
             "{\n\t\"name\": \"@x/a\",\n\t\"dependencies\": {\n\t\t\"version\": \"1.0.0\"\n\t},\n\t\"version\": \"0.2.1\",\n\t\"type\": \"module\"\n}\n"
+        );
+    }
+
+    fn key(catalog: &str, name: &str) -> CatalogKey {
+        CatalogKey {
+            catalog: catalog.to_owned(),
+            name: name.to_owned(),
+        }
+    }
+
+    #[test]
+    fn reads_catalogs() {
+        let text = "packages: [packages/*]\ncatalog:\n  mobx: ^7.1.9\ncatalogs:\n  legacy:\n    mobx: '6'\n  empty:\n";
+        assert_eq!(
+            catalogs_in(text).unwrap(),
+            Catalogs::from([
+                (key("default", "mobx"), "^7.1.9".to_owned()),
+                (key("legacy", "mobx"), "6".to_owned()),
+            ])
+        );
+        assert_eq!(
+            catalogs_in("catalogs:\n  default:\n    mobx: ^7.1.9\n").unwrap(),
+            catalogs_in("catalog:\n  mobx: ^7.1.9\n").unwrap()
+        );
+        for text in ["", "packages: []\n", "catalog:\ncatalogs:\n"] {
+            assert!(catalogs_in(text).unwrap().is_empty(), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn catalog_deps_skip_dev() {
+        let manifest = serde_json::json!({
+            "dependencies": { "a": "catalog:", "b": "^1.0.0" },
+            "optionalDependencies": { "c": "catalog:legacy" },
+            "peerDependencies": { "a": "catalog:default", "d": "catalog:" },
+            "devDependencies": { "e": "catalog:" },
+        });
+        assert_eq!(
+            catalog_deps(&manifest),
+            vec![key("default", "a"), key("default", "d"), key("legacy", "c")]
         );
     }
 

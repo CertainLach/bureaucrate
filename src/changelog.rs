@@ -9,7 +9,7 @@ const RELEASE_KIND: &str = "release";
 
 pub struct Dependency {
     pub name: String,
-    pub version: Version,
+    pub version: String,
 }
 
 fn capitalize(s: &str) -> String {
@@ -216,7 +216,7 @@ mod tests {
         let refs: Vec<&Change> = changes.iter().collect();
         let deps = [Dependency {
             name: "@x/dep".into(),
-            version: v("0.2.1"),
+            version: "0.2.1".into(),
         }];
         let out = render(&refs, &deps, true);
         assert_eq!(

@@ -18,13 +18,13 @@ use crate::{
 #[command(group(clap::ArgGroup::new("mode").required(true)))]
 pub struct Opts {
     #[arg(long, group = "mode")]
-    global: bool,
+    pub global: bool,
     #[arg(long, group = "mode")]
-    local: bool,
+    pub local: bool,
     #[arg(long, requires = "global")]
-    version: Option<Version>,
+    pub version: Option<Version>,
     #[arg(short, long)]
-    interactive: bool,
+    pub interactive: bool,
 }
 
 pub async fn run(vcs: &mut Vcs, opts: Opts) -> Result<()> {

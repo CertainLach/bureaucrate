@@ -1,7 +1,7 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use anyhow::{Result, bail};
-use jj_lib::{commit::Commit, repo_path::RepoPathBuf};
+use jj_lib::{commit::Commit, merged_tree::MergedTree, repo_path::RepoPathBuf};
 use semver::Version;
 
 use crate::{
@@ -11,7 +11,10 @@ use crate::{
     marker::{self, Marker},
     prompt,
     vcs::{Finish, Tag, Target, Vcs},
-    workspace::{CHANGELOG, Edits, Package, Workspace, file_in, is_generated, is_manifest},
+    workspace::{
+        CHANGELOG, CatalogKey, Catalogs, Edits, Package, Workspace, catalog_source, catalogs_in,
+        file_in, is_generated, is_manifest,
+    },
 };
 
 #[derive(clap::Args)]
@@ -137,6 +140,69 @@ async fn relevant_paths(vcs: &Vcs, commit: &Commit) -> Result<Vec<RepoPathBuf>> 
         out.push(path);
     }
     Ok(out)
+}
+
+async fn catalogs_at(vcs: &Vcs, tree: &MergedTree) -> Result<Catalogs> {
+    match vcs.read_file(tree, &catalog_source()).await? {
+        Some(text) => catalogs_in(&text),
+        None => Ok(Catalogs::new()),
+    }
+}
+
+async fn updated_entries(
+    vcs: &Vcs,
+    bounds: &[&Commit],
+    current: &Catalogs,
+) -> Result<BTreeSet<CatalogKey>> {
+    let mut out = BTreeSet::new();
+    for bound in bounds {
+        let old = catalogs_at(vcs, &bound.tree()).await?;
+        out.extend(
+            current
+                .iter()
+                .filter(|(key, range)| old.get(key).is_some_and(|old| old != *range))
+                .map(|(key, _)| key.clone()),
+        );
+    }
+    Ok(out)
+}
+
+async fn changed_entries(vcs: &Vcs, commit: &Commit) -> Result<Catalogs> {
+    let mut sides = vec![];
+    for tree in [vcs.parent_tree(commit).await?, commit.tree()] {
+        sides.push(catalogs_at(vcs, &tree).await.unwrap_or_else(|e| {
+            tracing::warn!("ignoring catalogs around {}: {e:#}", short(commit));
+            Catalogs::new()
+        }));
+    }
+    let mut after = sides.pop().expect("two sides");
+    let before = sides.pop().expect("two sides");
+    after.retain(|key, range| before.get(key) != Some(range));
+    Ok(after)
+}
+
+struct CatalogUpdate {
+    key: CatalogKey,
+    range: String,
+    bump: Bump,
+    commit: String,
+}
+
+fn catalog_lines<'a>(
+    updates: impl IntoIterator<Item = &'a CatalogUpdate>,
+    current: &Catalogs,
+) -> Vec<Dependency> {
+    let lines: BTreeSet<(&String, &String)> = updates
+        .into_iter()
+        .map(|u| (&u.key.name, &current[&u.key]))
+        .collect();
+    lines
+        .into_iter()
+        .map(|(name, range)| Dependency {
+            name: name.clone(),
+            version: range.clone(),
+        })
+        .collect()
 }
 
 fn propagate(
@@ -283,8 +349,11 @@ pub async fn run(vcs: &mut Vcs, opts: Opts) -> Result<()> {
         .chain(&others)
         .map(|s| &s.commit)
         .collect();
+    let catalogs = catalogs_at(vcs, &target.commit.tree()).await?;
+    let updated = updated_entries(vcs, &bounds, &catalogs).await?;
     let mut changes = vec![];
     let mut touched: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    let mut catalog_updates: BTreeMap<String, Vec<CatalogUpdate>> = BTreeMap::new();
     for commit in vcs.range(&bounds, &target.commit).await? {
         let paths = relevant_paths(vcs, &commit).await?;
         let hits: Vec<&str> = ws
@@ -293,7 +362,18 @@ pub async fn run(vcs: &mut Vcs, opts: Opts) -> Result<()> {
             .filter(|p| paths.iter().any(|path| p.touches(path)))
             .map(|p| p.name.as_str())
             .collect();
-        if hits.is_empty() {
+        let mut entries = Catalogs::new();
+        if !updated.is_empty() && paths.contains(&catalog_source()) {
+            entries = changed_entries(vcs, &commit).await?;
+            entries.retain(|key, _| updated.contains(key));
+        }
+        let catalog_hits: Vec<(&str, &CatalogKey, &String)> = ws
+            .packages
+            .iter()
+            .flat_map(|p| p.catalog_deps.iter().map(|key| (p.name.as_str(), key)))
+            .filter_map(|(name, key)| Some((name, key, entries.get(key)?)))
+            .collect();
+        if hits.is_empty() && catalog_hits.is_empty() {
             continue;
         }
         let description = if commit.id() == target.commit.id() {
@@ -301,7 +381,19 @@ pub async fn run(vcs: &mut Vcs, opts: Opts) -> Result<()> {
         } else {
             commit.description().to_owned()
         };
-        changes.push(Change::parse(&description));
+        let change = Change::parse(&description);
+        for (name, key, range) in catalog_hits {
+            catalog_updates
+                .entry(name.to_owned())
+                .or_default()
+                .push(CatalogUpdate {
+                    key: key.clone(),
+                    range: range.clone(),
+                    bump: change.bump().min(Bump::Patch),
+                    commit: short(&commit),
+                });
+        }
+        changes.push(change);
         for name in hits {
             touched
                 .entry(name.to_owned())
@@ -322,6 +414,13 @@ pub async fn run(vcs: &mut Vcs, opts: Opts) -> Result<()> {
                     .unwrap_or_default();
                 let reason = format!("{} change(s), {bump} bump", idxs.len());
                 from_changes.insert(name.clone(), (bump, vec![reason]));
+            }
+            for (name, updates) in &catalog_updates {
+                let (bump, reasons) = from_changes.entry(name.clone()).or_default();
+                for u in updates {
+                    *bump = u.bump.max(*bump);
+                    reasons.push(format!("{} -> {} ({})", u.key, u.range, u.commit));
+                }
             }
             let mut overrides: BTreeMap<String, Bump> = BTreeMap::new();
             loop {
@@ -461,15 +560,21 @@ pub async fn run(vcs: &mut Vcs, opts: Opts) -> Result<()> {
                     .collect();
                 dep_names.sort();
                 dep_names.dedup();
-                let deps: Vec<Dependency> = dep_names
+                let mut deps: Vec<Dependency> = dep_names
                     .into_iter()
                     .filter_map(|name| {
                         releases.get(&name).map(|r| Dependency {
                             name,
-                            version: r.to.clone(),
+                            version: r.to.to_string(),
                         })
                     })
                     .collect();
+                deps.extend(catalog_lines(
+                    pkgs.iter()
+                        .filter_map(|p| catalog_updates.get(&p.name))
+                        .flatten(),
+                    &catalogs,
+                ));
                 let body = changelog::render(&refs, &deps, false);
                 let entry = changelog::entry(to, &date, &body);
                 for p in &pkgs {
@@ -494,7 +599,11 @@ pub async fn run(vcs: &mut Vcs, opts: Opts) -> Result<()> {
         }
         Marker::Global(to) => {
             let refs: Vec<&Change> = changes.iter().collect();
-            let body = changelog::render(&refs, &[], true);
+            let body = changelog::render(
+                &refs,
+                &catalog_lines(catalog_updates.values().flatten(), &catalogs),
+                true,
+            );
             let entry = changelog::entry(to, &date, &body);
             notes.insert(format!("v{to}"), body);
             let path = file_in(jj_lib::repo_path::RepoPath::root(), CHANGELOG);
@@ -587,7 +696,8 @@ pub async fn run(vcs: &mut Vcs, opts: Opts) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::workspace::Kind;
+    use crate::{init, workspace::Kind};
+    use jj_lib::{config::StackedConfig, settings::UserSettings};
 
     const CARGO: Kind = Kind::Cargo {
         inherits_version: false,
@@ -658,6 +768,227 @@ mod tests {
         assert_eq!(bump_of(&bumps, "@x/web"), Bump::None);
         assert_eq!(bump_of(&bumps, "cli"), Bump::Major);
         assert_eq!(bumps["cli"].1, vec!["set interactively".to_owned()]);
+    }
+
+    static NO_USER_CONFIG: std::sync::Once = std::sync::Once::new();
+
+    struct Fixture {
+        dir: std::path::PathBuf,
+        vcs: Vcs,
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    const CATALOGS: &str =
+        "catalog:\n  mobx: 7.1.8\n  unused: ^1.0.0\ncatalogs:\n  legacy:\n    mobx: ^6.0.0\n";
+
+    impl Fixture {
+        async fn new(test: &str, global: bool) -> Self {
+            let dir =
+                std::env::temp_dir().join(format!("bureaucrate-{}-{test}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let dir = dunce::canonicalize(dir).unwrap();
+            let settings =
+                UserSettings::from_config_and_home_dir(StackedConfig::with_defaults(), None)
+                    .unwrap();
+            jj_lib::workspace::Workspace::init_simple(&settings, &dir, "default".as_ref())
+                .await
+                .unwrap();
+            NO_USER_CONFIG.call_once(|| unsafe { std::env::set_var("JJ_CONFIG", "") });
+            let vcs = Vcs::load(&dir).await.unwrap();
+            let mut f = Self { dir, vcs };
+            f.catalogs(CATALOGS);
+            for (name, deps) in [
+                ("dep", r#""dependencies": { "mobx": "catalog:" }"#),
+                (
+                    "optional",
+                    r#""optionalDependencies": { "mobx": "catalog:default" }"#,
+                ),
+                ("peer", r#""peerDependencies": { "mobx": "catalog:" }"#),
+                ("dev", r#""devDependencies": { "mobx": "catalog:" }"#),
+                ("named", r#""dependencies": { "mobx": "catalog:legacy" }"#),
+                ("pinned", r#""dependencies": { "mobx": "7.1.8" }"#),
+            ] {
+                f.manifest(name, deps);
+            }
+            let opts = init::Opts {
+                global,
+                local: !global,
+                version: None,
+                interactive: false,
+            };
+            init::run(&mut f.vcs, opts).await.unwrap();
+            f
+        }
+
+        fn write(&self, path: &str, text: &str) {
+            let path = self.dir.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+
+        fn catalogs(&self, text: &str) {
+            self.write(
+                "pnpm-workspace.yaml",
+                &format!("packages:\n  - packages/*\n{text}"),
+            );
+        }
+
+        fn manifest(&self, name: &str, deps: &str) {
+            self.write(
+                &format!("packages/{name}/package.json"),
+                &format!("{{\n\"name\": \"{name}\",\n\"version\": \"1.0.0\",\n{deps}\n}}\n"),
+            );
+        }
+
+        async fn commit(&mut self, description: &str) {
+            self.vcs.snapshot().await.unwrap();
+            let target = self.vcs.target().await.unwrap();
+            assert!(target.is_wc);
+            let finish = Finish {
+                description: description.to_owned(),
+                tags: vec![],
+                drop_tags: vec![],
+                operation: "commit".to_owned(),
+            };
+            self.vcs.finish(&target, finish).await.unwrap();
+        }
+
+        async fn seal(&mut self) {
+            let opts = Opts {
+                dry_run: false,
+                version: None,
+                interactive: false,
+            };
+            run(&mut self.vcs, opts).await.unwrap();
+        }
+
+        fn released(&self) -> Vec<(String, String)> {
+            Workspace::discover(&self.dir)
+                .unwrap()
+                .packages
+                .into_iter()
+                .filter(|p| p.version != Version::new(1, 0, 0))
+                .map(|p| (p.name, p.version.to_string()))
+                .collect()
+        }
+
+        fn changelog(&self, path: &str) -> String {
+            let text = std::fs::read_to_string(self.dir.join(path)).unwrap();
+            let (_, entry) = text.split_once("## [v").unwrap();
+            entry.split_once("\n\n").unwrap().1.to_owned()
+        }
+    }
+
+    fn released(names: &[&str]) -> Vec<(String, String)> {
+        names
+            .iter()
+            .map(|n| ((*n).to_owned(), "1.0.1".to_owned()))
+            .collect()
+    }
+
+    #[test]
+    fn default_catalog_releases_users() {
+        pollster::block_on(async {
+            let mut f = Fixture::new("default", false).await;
+            f.catalogs(&CATALOGS.replace("7.1.8", "^7.1.9"));
+            f.commit("feat!: use ranges\n").await;
+            f.seal().await;
+            assert_eq!(f.released(), released(&["dep", "optional", "peer"]));
+            for name in ["dep", "optional", "peer"] {
+                assert_eq!(
+                    f.changelog(&format!("packages/{name}/CHANGELOG.md")),
+                    "### Dependencies\n\n- Updated `mobx` to ^7.1.9\n"
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn named_catalog_releases_users() {
+        pollster::block_on(async {
+            let mut f = Fixture::new("named", false).await;
+            f.catalogs(&CATALOGS.replace("^6.0.0", "^6.1.0"));
+            f.commit("chore: update mobx\n").await;
+            f.seal().await;
+            assert_eq!(f.released(), released(&["named"]));
+            assert_eq!(
+                f.changelog("packages/named/CHANGELOG.md"),
+                "### Dependencies\n\n- Updated `mobx` to ^6.1.0\n"
+            );
+        });
+    }
+
+    #[test]
+    fn unrelated_catalog_edits_release_nothing() {
+        pollster::block_on(async {
+            let mut f = Fixture::new("unrelated", false).await;
+            f.catalogs(&format!(
+                "{}  extra:\n    mobx: ^5.0.0\noverrides:\n  mobx: 7.1.8\n",
+                CATALOGS.replace("^1.0.0", "^2.0.0")
+            ));
+            f.commit("fix: unused entries\n").await;
+            f.catalogs("catalogs:\n  legacy:\n    mobx: ^6.0.0\n  default:\n    mobx: 7.1.8\n");
+            f.commit("fix: remove an entry and move the default catalog\n")
+                .await;
+            f.seal().await;
+            assert_eq!(f.released(), vec![]);
+        });
+    }
+
+    #[test]
+    fn catalog_changes_are_compared_to_the_last_seal() {
+        pollster::block_on(async {
+            let mut f = Fixture::new("reverted", false).await;
+            f.catalogs(&CATALOGS.replace("7.1.8", "^7.1.9"));
+            f.commit("fix: range\n").await;
+            f.catalogs(CATALOGS);
+            f.commit("fix: revert range\n").await;
+            f.seal().await;
+            assert_eq!(f.released(), vec![]);
+
+            f.catalogs("catalog:\n");
+            f.commit("fix: remove\n").await;
+            f.catalogs(&CATALOGS.replace("7.1.8", "^7.2.0"));
+            f.commit("fix: add back\n").await;
+            f.seal().await;
+            assert_eq!(f.released(), released(&["dep", "optional", "peer"]));
+        });
+    }
+
+    #[test]
+    fn added_entry_releases_edited_manifests_only() {
+        pollster::block_on(async {
+            let mut f = Fixture::new("added", false).await;
+            f.catalogs(&format!("{CATALOGS}  next:\n    mobx: ^8.0.0\n"));
+            f.manifest("pinned", r#""dependencies": { "mobx": "catalog:next" }"#);
+            f.commit("fix: use the catalog\n").await;
+            f.seal().await;
+            assert_eq!(f.released(), released(&["pinned"]));
+            assert_eq!(
+                f.changelog("packages/pinned/CHANGELOG.md"),
+                "### Bugfixes\n\n- Use the catalog\n"
+            );
+        });
+    }
+
+    #[test]
+    fn global_seal_covers_catalogs() {
+        pollster::block_on(async {
+            let mut f = Fixture::new("global", true).await;
+            f.catalogs(&CATALOGS.replace("7.1.8", "^7.1.9"));
+            f.commit("fix: range\n").await;
+            f.seal().await;
+            assert_eq!(f.released().len(), 6);
+            assert_eq!(
+                f.changelog(CHANGELOG),
+                "### Bugfixes\n\n- Range\n\n### Dependencies\n\n- Updated `mobx` to ^7.1.9\n"
+            );
+        });
     }
 
     #[test]
